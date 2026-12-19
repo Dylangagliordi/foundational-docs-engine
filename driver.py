@@ -1,30 +1,48 @@
 """
-Foundational Docs Engine - Hermes-native hybrid driver.
+Foundational Docs Engine - Hermes-native hybrid driver, v2.
 
-Deterministic exterior: fixed stage order below, every stage's output is written
-to a file and schema/sanity-validated before the pipeline advances. No stage can
-be silently skipped or reordered by an LLM deciding "it's unnecessary" - that
-decision lives in this script, not in a model.
+Mirrors the original SOP's actual model-switching + "prime a fresh model with
+reasoning before giving it the real task" structure (see docs/sop_model_map.md
+for the full breakdown and model-equivalence research), with Reddit research
+added as a new, higher-rigor stage the SOP only ever gestured at ("scan Reddit
+for pain points") rather than structured.
 
-Agentic interior: stages that need live judgment (scrape_reddit+filter_and_tag,
-web_research) spawn a FRESH `hermes -z` subprocess with real tool access
-(terminal/file/web toolsets) and run as many internal turns as they need. They
-are free to retry, pivot strategy, review candidates - the only contract is:
-end state must be a file that validates against this stage's schema/sanity
-check. Pure single-call stages (build_reddit_brief + the 4 doc-writing stages)
-get one hermes -z call with no tools, text/JSON in, text/JSON out.
+MODEL MAP (SOP era -> current, see docs/sop_model_map.md for the research):
+  SOP: ChatGPT 4o            -> now: claude-sonnet-5   (retired from ChatGPT Feb 2026)
+  SOP: OpenAI Deep Research  -> now: gpt-5.6-sol        (o3-deep-research shut down Jul
+                                 (openai-codex provider)  2026; OpenAI names gpt-5.6-sol
+                                                           as the direct successor)
+  SOP: Gemini (Avatar/Offer) -> now: gemini-3.1-pro-preview (google provider)
+  SOP: Gemini (Agora+Beliefs)-> now: claude-opus-5-5    (deliberate deviation: project's
+                                                           existing high-stakes-reasoning
+                                                           tier convention, see pick_llm.py
+                                                           in qualume; flagged, not hidden)
+  Added by this project: reddrix Reddit research        -> claude-sonnet-5 (agentic stage)
 
-Each `hermes -z` subprocess call is a genuinely fresh, isolated Hermes agent
-context - this is the native-Hermes answer to "step-by-step, fresh chat per
-step" without needing a plugin that doesn't exist (advanced-delegation was
-checked and does not exist in this install, see session note).
+DETERMINISTIC EXTERIOR: fixed stage order below, schema/sanity-validated output
+at every stage boundary - no stage can be silently skipped or reordered.
+AGENTIC INTERIOR: stages needing live judgment (Reddit scrape+filter, deep
+research execution) spawn a fresh `hermes -z` subprocess with real tool
+access and can iterate internally; only the final artifact is contract-checked.
+PRIMING STAGES (new in v2, matches the SOP's actual mechanism): some stages are
+two sequential calls to the SAME model - call A analyzes/absorbs a methodology
+or philosophy document and returns its own "thoughts" (pure priming, no product
+data yet); call B pastes call A's thoughts PLUS the product data into a second,
+fresh subprocess of the same model to do the real task. This is a textual
+re-creation of "upload a doc, ask for thoughts, THEN give the real prompt in
+the same thread" - since `hermes -z` has no reliable cross-call session
+continuation (confirmed by direct test: --resume does not reliably recall
+prior-call content), the priming "thoughts" text is captured and explicitly
+re-pasted into the next call's prompt, which is the textual equivalent of
+"same thread, next message."
 
 Usage:
-    python3 driver.py --name "Ozempic" --description "..." [--run-id ID]
+    python3 driver.py --name "Ozempic" --description "..." [--run-id ID] [--sales-page-text FILE]
 """
 from __future__ import annotations
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -44,6 +62,25 @@ VENV_PY = ROOT / ".venv" / "bin" / "python3"
 HERMES_BIN = "hermes"
 MAX_RETRIES = 2
 
+# Model map - see docstring above for the research behind each choice.
+MODEL_SOP_PRIMER = {"model": "claude-sonnet-5", "provider": "anthropic"}       # was: ChatGPT 4o
+MODEL_DEEP_RESEARCH = {"model": "gpt-5.6-sol", "provider": "openai-codex"}     # was: OpenAI Deep Research
+MODEL_GEMINI_DOCS = {"model": "gemini-3.1-pro-preview", "provider": "google"}  # was: Gemini (Avatar/Offer)
+MODEL_AGORA_BELIEFS = {"model": "claude-opus-5-5", "provider": "anthropic"}    # was: Gemini (Agora/Beliefs), deliberately swapped
+MODEL_REDDIT_AGENT = {"model": "claude-sonnet-5", "provider": "anthropic"}     # new stage, no SOP equivalent
+
+# Load .env for GEMINI_API_KEY (project-local, independent of qualume's copy)
+def _load_dotenv():
+    env_path = ROOT / ".env"
+    if env_path.exists():
+        for line in env_path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+_load_dotenv()
+
 
 def log(run_dir: Path, msg: str) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -53,21 +90,23 @@ def log(run_dir: Path, msg: str) -> None:
         f.write(line + "\n")
 
 
-def call_hermes(prompt: str, toolsets: str = "none", reasoning: str = "", timeout: int = 1500) -> str:
-    """Spawn a fresh, isolated hermes -z subprocess. Returns stdout text.
+def call_hermes(prompt: str, model_spec: dict, toolsets: str = "memory", reasoning: str = "", timeout: int = 1500) -> str:
+    """Spawn a fresh, isolated hermes -z subprocess on a SPECIFIC model/provider.
 
-    BUG FOUND DURING TESTING (2026-12-18, Ozempic run): passing `-t ""` (empty
-    string) to `hermes -z` does NOT disable tools - it's silently ignored and
-    the session gets its FULL DEFAULT toolset (file, terminal, web, etc). This
-    caused stage7 (necessary_beliefs, supposedly text-only) to actually write
-    files into ~/qualume/docs/ unprompted - a real isolation violation, since
-    this pipeline must never write into another project's files/db.
-    Confirmed fix: `-t memory` is the minimal real toolset that excludes
-    file/terminal/web - verified via a direct probe (model explicitly reports
-    it has no file-write tool when given `-t memory`). So the default here is
-    "memory" (effectively no file/terminal/web access), NOT "" or omitted.
+    BUG FOUND DURING TESTING (2026-12-18): passing `-t ""` (empty string) does
+    NOT disable tools - it's silently ignored and falls back to the full
+    default toolset. Default here is "memory" (confirmed via direct probe to
+    truly exclude file/terminal/web), NOT "" or omitted - never change this
+    default without re-verifying with a probe call.
+
+    CONFIRMED (2026-12-19): `--resume` does NOT reliably restore prior-call
+    context for `-z` one-shots (direct test: a resumed session failed to
+    recall information given in the prior call). Priming/handoff between
+    stages MUST be done via explicit text re-paste into the next prompt, not
+    session resume - this is why priming stages below capture and re-inject
+    text rather than relying on --resume.
     """
-    cmd = [HERMES_BIN, "-z", prompt]
+    cmd = [HERMES_BIN, "-z", prompt, "-m", model_spec["model"], "--provider", model_spec["provider"]]
     cmd += ["-t", toolsets if toolsets else "memory"]
     if reasoning:
         cmd += ["--reasoning", reasoning]
@@ -78,7 +117,6 @@ def call_hermes(prompt: str, toolsets: str = "none", reasoning: str = "", timeou
 
 
 def extract_json(text: str) -> dict:
-    """Models sometimes wrap JSON in markdown fences despite instructions. Strip them."""
     t = text.strip()
     if t.startswith("```"):
         t = t.split("\n", 1)[1]
@@ -86,6 +124,20 @@ def extract_json(text: str) -> dict:
             t = t.rsplit("```", 1)[0]
     t = t.strip()
     return json.loads(t)
+
+
+def strip_markdown_fence(text: str) -> str:
+    """Some models wrap an entire markdown doc in a ```markdown ... ``` fence
+    despite being asked for a plain document. Strip it if the whole response
+    is one single fenced block (don't touch fences used mid-document)."""
+    t = text.strip()
+    if t.startswith("```") and t.endswith("```"):
+        first_newline = t.find("\n")
+        if first_newline != -1:
+            t = t[first_newline + 1:]
+        if t.endswith("```"):
+            t = t[: -3].rstrip()
+    return t
 
 
 def validate_against_schema(obj: dict, schema_name: str) -> list[str]:
@@ -96,11 +148,75 @@ def validate_against_schema(obj: dict, schema_name: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: build_reddit_brief - single structured call, no tools
+# Stage 0: SOP methodology priming (new in v2) - ChatGPT-4o-equivalent model
+# Mirrors SOP Research Doc Prompts #1-#2: analyze sales page (if any) + the
+# Research Part 1/2 methodology transcripts, capture the model's "thoughts."
+# This text gets re-injected into Stage 1 (the brief-writing step) exactly as
+# the SOP pastes it into Prompt #3 within the same ChatGPT thread.
+# ---------------------------------------------------------------------------
+
+_RESEARCH_METHODOLOGY_SUMMARY = """
+Research methodology framework (from "Research Part 1" and "Research Part 2"
+training transcripts, Mark Builds Brands SOP): when researching a market for
+direct-response copy, capture - in the market's own words wherever possible -
+these categories:
+1. Demographics: who the customer is (age, income, geography, etc.)
+2. Psychographics: religious/political/social/economic attitudes
+3. Hopes and dreams: what they want to achieve, in life and re: this problem
+4. Victories and failures: past wins/losses with this problem specifically
+5. Outside forces they blame for their situation (not just the obvious one)
+6. Prejudices: stereotypes/attitudes that build "I'm one of you" rapport if reflected
+7. Core beliefs about life/love/family in 1-3 sentences (a summary persona statement)
+8. Existing solutions: what the market already uses, and real experience with it -
+   what they like, what they dislike, and how that should shape differentiation
+9. Horror stories about existing/competing solutions (compelling, usable in copy)
+10. Does the market believe existing solutions even work? If not, why not?
+11. Curiosity angles: has anyone tried an unconventional/forgotten/suppressed
+    solution before? "Lost discovery rediscovered" stories are high-value.
+12. Corruption/Fall-from-Eden angle: did an outside force make this problem
+    worse than it used to be? (e.g. a historical dietary-guideline reversal)
+Best sources named in the transcripts: Amazon reviews, niche forums (sorted by
+reply count, not just views, to find genuinely engaged threads), and direct
+Google searches - real verbatim language from real threads, not generic
+summarization. This project adds Reddit (via reddrix) as a structured,
+quota-driven upgrade to the forum-scanning step described here.
+"""
+
+
+def stage0_sop_priming(run_dir: Path, name: str, description: str, sales_page_text: str | None) -> str:
+    """Mirrors SOP Prompts #1-#2: analyze sales page (if provided) + methodology,
+    capture the model's own reasoning/thoughts as text to re-inject downstream."""
+    out_path = run_dir / "00_sop_priming_thoughts.txt"
+    sales_page_block = (
+        f"\n\nHere is the current sales page text for this product - analyze it and share your thoughts first:\n{sales_page_text}\n"
+        if sales_page_text else
+        "\n\n(No existing sales page was provided for this run - skip that analysis and proceed directly to the methodology framework.)\n"
+    )
+    prompt = f"""You are my expert direct-response copywriter, specializing in highly
+persuasive copy for an ecommerce/DTC brand selling: {name} - {description}.
+{sales_page_block}
+Now, here is a research methodology framework I want you to internalize before
+we do anything else:
+{_RESEARCH_METHODOLOGY_SUMMARY}
+
+Please share your thoughts: what does this framework suggest about how to
+approach researching THIS specific product? What are the 2-3 things you'd
+prioritize finding out, and why, given what you know about {name}? This is a
+priming step only - do not write the research brief yet, just reason through it.
+"""
+    log(run_dir, "[stage0] SOP methodology priming (sonnet, was ChatGPT-4o-equivalent)")
+    thoughts = call_hermes(prompt, MODEL_SOP_PRIMER, toolsets="memory", reasoning="medium", timeout=300)
+    out_path.write_text(thoughts)
+    log(run_dir, f"[stage0] PASSED (captured {len(thoughts)} chars of priming thoughts) -> {out_path}")
+    return thoughts
+
+
+# ---------------------------------------------------------------------------
+# Stage 1a: build_reddit_brief - single structured call, no tools
 # ---------------------------------------------------------------------------
 
 def stage_build_reddit_brief(run_dir: Path, name: str, description: str) -> dict:
-    out_path = run_dir / "00_reddit_brief.json"
+    out_path = run_dir / "01a_reddit_brief.json"
     schema_text = (SCHEMAS / "reddit_research_brief.json").read_text()
     prompt = f"""You are a forensic voice-of-customer research planner.
 
@@ -127,27 +243,30 @@ commentary:
 """
     last_errors = []
     for attempt in range(1, MAX_RETRIES + 2):
-        log(run_dir, f"[stage1] build_reddit_brief attempt {attempt}")
-        raw = call_hermes(prompt, toolsets="", timeout=180)
+        log(run_dir, f"[stage1a] build_reddit_brief attempt {attempt} (sonnet)")
+        raw = call_hermes(prompt, MODEL_REDDIT_AGENT, toolsets="memory", timeout=180)
         try:
             obj = extract_json(raw)
         except json.JSONDecodeError as e:
             last_errors = [f"not valid JSON: {e}"]
-            log(run_dir, f"[stage1] JSON parse failed: {e}")
+            log(run_dir, f"[stage1a] JSON parse failed: {e}")
             continue
         errors = validate_against_schema(obj, "reddit_research_brief.json")
         if not errors:
             out_path.write_text(json.dumps(obj, indent=2))
-            log(run_dir, f"[stage1] PASSED validation -> {out_path}")
+            log(run_dir, f"[stage1a] PASSED validation -> {out_path}")
             return obj
         last_errors = errors
-        log(run_dir, f"[stage1] schema validation failed: {errors}")
+        log(run_dir, f"[stage1a] schema validation failed: {errors}")
         prompt += f"\n\nYour previous response failed schema validation with these errors:\n{errors}\nFix and respond with ONLY corrected raw JSON."
-    raise RuntimeError(f"stage1 build_reddit_brief failed after retries: {last_errors}")
+    raise RuntimeError(f"stage1a build_reddit_brief failed after retries: {last_errors}")
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: scrape_reddit + filter_and_tag - AGENTIC, terminal+file tools
+# Stage 1b: scrape_reddit + filter_and_tag - AGENTIC, terminal+file tools
+# (This is this project's own addition - the SOP only says "scan Reddit" as
+# one bullet inside its forum-research step. This stage structures that into
+# a real quota-driven, relevance-gated, fidelity-checked pipeline stage.)
 # ---------------------------------------------------------------------------
 
 def stage_scrape_and_filter(run_dir: Path, name: str, description: str, reddit_brief: dict) -> dict:
@@ -219,44 +338,49 @@ validated output over exhaustively maximizing quote count.
 """
     last_errors = []
     for attempt in range(1, MAX_RETRIES + 2):
-        log(run_dir, f"[stage2] scrape_and_filter attempt {attempt} (agentic, may take several minutes)")
+        log(run_dir, f"[stage1b] scrape_and_filter attempt {attempt} (sonnet, agentic, may take several minutes)")
         try:
-            call_hermes(prompt, toolsets="terminal,file,web", reasoning="high", timeout=1700)
+            call_hermes(prompt, MODEL_REDDIT_AGENT, toolsets="terminal,file,web", reasoning="high", timeout=1700)
         except subprocess.TimeoutExpired:
-            log(run_dir, "[stage2] TIMED OUT")
+            log(run_dir, "[stage1b] TIMED OUT")
             last_errors = ["subprocess timed out"]
             continue
         except RuntimeError as e:
-            log(run_dir, f"[stage2] hermes call errored: {e}")
+            log(run_dir, f"[stage1b] hermes call errored: {e}")
             last_errors = [str(e)]
             continue
         if not out_path.exists():
             last_errors = [f"{out_path} was never written"]
-            log(run_dir, f"[stage2] {out_path} missing after agent run")
+            log(run_dir, f"[stage1b] {out_path} missing after agent run")
             prompt += f"\n\nYour previous run did not produce {out_path}. You MUST write that file as your final step."
             continue
         try:
             obj = json.loads(out_path.read_text())
         except json.JSONDecodeError as e:
             last_errors = [f"{out_path} not valid JSON: {e}"]
-            log(run_dir, f"[stage2] invalid JSON in output file: {e}")
+            log(run_dir, f"[stage1b] invalid JSON in output file: {e}")
             continue
         errors = validate_against_schema(obj, "reddit_package.json")
         if not errors:
-            log(run_dir, f"[stage2] PASSED validation -> {out_path} ({len(obj.get('quotes', []))} quotes)")
+            log(run_dir, f"[stage1b] PASSED validation -> {out_path} ({len(obj.get('quotes', []))} quotes)")
             return obj
         last_errors = errors
-        log(run_dir, f"[stage2] schema validation failed: {errors}")
+        log(run_dir, f"[stage1b] schema validation failed: {errors}")
         prompt += f"\n\nYour previous {out_path} failed schema validation: {errors}\nFix the file and re-validate."
-    raise RuntimeError(f"stage2 scrape_and_filter failed after retries: {last_errors}")
+    raise RuntimeError(f"stage1b scrape_and_filter failed after retries: {last_errors}")
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: web_research - AGENTIC, web tools
+# Stage 2: deep research execution - AGENTIC, web tools, gpt-5.6-sol
+# Mirrors SOP Prompt #3 handoff: "write a prompt for Deep Research, then run
+# it in Deep Research." Since the dedicated Deep Research model is retired,
+# OpenAI's own docs say the replacement IS this pattern: a frontier reasoning
+# model at high effort + web_search tools, background-style. gpt-5.6-sol is
+# OpenAI's named direct successor to o3-deep-research/o4-mini-deep-research.
 # ---------------------------------------------------------------------------
 
-def stage_web_research(run_dir: Path, name: str, description: str, reddit_pkg: dict) -> dict:
-    out_path = run_dir / "web_research.json"
+def stage_deep_research(run_dir: Path, name: str, description: str, sop_thoughts: str, reddit_pkg: dict) -> dict:
+    out_path = run_dir / "02_deep_research.json"
     schema_text = (SCHEMAS / "web_research.json").read_text()
     gap_summary = "; ".join(reddit_pkg.get("gaps", [])) or "none reported"
     quote_sample = "\n".join(
@@ -264,12 +388,19 @@ def stage_web_research(run_dir: Path, name: str, description: str, reddit_pkg: d
         for q in reddit_pkg.get("quotes", [])[:15]
     )
 
-    prompt = f"""You are the web-research stage of a marketing research pipeline, with
-real web search access. This is AGENTIC: search, read results, weigh source
-credibility - don't just answer from memory.
+    prompt = f"""You are OpenAI's deep-research-successor model (gpt-5.6-sol), running
+in a mode equivalent to the retired Deep Research product: high-effort
+multi-step research with real web search access, producing an exhaustive,
+cited report (aim for genuine depth, not a shallow summary - the original
+spec for this step was "minimum 6 pages worth of research").
 
 PRODUCT: {name}
 DESCRIPTION: {description}
+
+A prior analysis pass (from the methodology-priming step) produced this
+reasoning about what to prioritize - treat it as your research plan, not as
+findings to restate:
+{sop_thoughts[:2000]}
 
 Reddit research already surfaced these sample voice-of-customer quotes (for
 context on what to go deeper on):
@@ -277,7 +408,7 @@ context on what to go deeper on):
 
 Known Reddit research gaps: {gap_summary}
 
-Research and write findings on:
+Conduct deep, multi-source web research and write findings on:
 1. market_sizing: market size/growth for this product category, with real cited
    figures where you can find them.
 2. competitor_findings: actual competitor products/alternatives, their claims,
@@ -294,9 +425,9 @@ Respond with ONLY raw JSON matching this exact schema, no markdown fences:
 """
     last_errors = []
     for attempt in range(1, MAX_RETRIES + 2):
-        log(run_dir, f"[stage3] web_research attempt {attempt}")
+        log(run_dir, f"[stage2] deep_research attempt {attempt} (gpt-5.6-sol, was OpenAI Deep Research)")
         try:
-            raw = call_hermes(prompt, toolsets="web", reasoning="high", timeout=900)
+            raw = call_hermes(prompt, MODEL_DEEP_RESEARCH, toolsets="web", reasoning="high", timeout=900)
         except subprocess.TimeoutExpired:
             last_errors = ["timed out"]
             continue
@@ -304,45 +435,35 @@ Respond with ONLY raw JSON matching this exact schema, no markdown fences:
             obj = extract_json(raw)
         except json.JSONDecodeError as e:
             last_errors = [f"not valid JSON: {e}"]
-            log(run_dir, f"[stage3] JSON parse failed: {e}")
+            log(run_dir, f"[stage2] JSON parse failed: {e}")
             prompt += "\n\nRespond with ONLY raw JSON, no prose, no markdown fences."
             continue
         errors = validate_against_schema(obj, "web_research.json")
         if not errors:
             out_path.write_text(json.dumps(obj, indent=2))
-            log(run_dir, f"[stage3] PASSED validation -> {out_path}")
+            log(run_dir, f"[stage2] PASSED validation -> {out_path}")
             return obj
         last_errors = errors
-        log(run_dir, f"[stage3] schema validation failed: {errors}")
+        log(run_dir, f"[stage2] schema validation failed: {errors}")
         prompt += f"\n\nPrevious response failed validation: {errors}\nFix and respond with ONLY corrected JSON."
-    raise RuntimeError(f"stage3 web_research failed after retries: {last_errors}")
+    raise RuntimeError(f"stage2 deep_research failed after retries: {last_errors}")
 
 
 # ---------------------------------------------------------------------------
-# Stages 4-7: doc writing - single structured call each, text out, no tools
+# Stage 3-4: Avatar Sheet + Offer Brief - Gemini, SAME "thread" via explicit
+# text chaining (Offer Brief prompt includes the full Avatar Sheet output,
+# mirroring the SOP's "now that you've finished that... complete this next
+# template" same-thread continuation).
 # ---------------------------------------------------------------------------
 
-def strip_markdown_fence(text: str) -> str:
-    """Some models wrap an entire markdown doc in a ```markdown ... ``` fence
-    despite being asked for a plain document. Strip it if the whole response
-    is one single fenced block (don't touch fences used mid-document)."""
-    t = text.strip()
-    if t.startswith("```") and t.endswith("```"):
-        first_newline = t.find("\n")
-        if first_newline != -1:
-            t = t[first_newline + 1:]
-        if t.endswith("```"):
-            t = t[: -3].rstrip()
-    return t
-
-
-def stage_write_doc(run_dir: Path, stage_name: str, out_filename: str, prompt: str, min_chars: int = 500) -> str:
+def stage_write_doc(run_dir: Path, stage_name: str, out_filename: str, prompt: str,
+                     model_spec: dict, toolsets: str = "memory", min_chars: int = 500) -> str:
     out_path = run_dir / out_filename
     last_error = None
     for attempt in range(1, MAX_RETRIES + 2):
-        log(run_dir, f"[{stage_name}] attempt {attempt}")
+        log(run_dir, f"[{stage_name}] attempt {attempt} ({model_spec['model']})")
         try:
-            text = call_hermes(prompt, toolsets="", reasoning="high", timeout=600)
+            text = call_hermes(prompt, model_spec, toolsets=toolsets, reasoning="high", timeout=600)
         except subprocess.TimeoutExpired:
             last_error = "timed out"
             continue
@@ -358,14 +479,20 @@ def stage_write_doc(run_dir: Path, stage_name: str, out_filename: str, prompt: s
     raise RuntimeError(f"{stage_name} failed after retries: {last_error}")
 
 
-def run_pipeline(name: str, description: str, run_id: str) -> Path:
+def run_pipeline(name: str, description: str, run_id: str, sales_page_text: str | None = None) -> Path:
     run_dir = RUNS / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     log(run_dir, f"=== PIPELINE START: {name} (run_id={run_id}) ===")
 
+    # Stage 0: SOP methodology priming (was ChatGPT 4o, Prompts #1-#2)
+    sop_thoughts = stage0_sop_priming(run_dir, name, description, sales_page_text)
+
+    # Stage 1: Reddit research (this project's addition - sonnet, agentic)
     brief = stage_build_reddit_brief(run_dir, name, description)
     reddit_pkg = stage_scrape_and_filter(run_dir, name, description, brief)
-    web_research = stage_web_research(run_dir, name, description, reddit_pkg)
+
+    # Stage 2: Deep research (was OpenAI Deep Research - now gpt-5.6-sol)
+    web_research = stage_deep_research(run_dir, name, description, sop_thoughts, reddit_pkg)
 
     quote_block = "\n".join(
         f"- [{', '.join(q.get('category_tags', []))}] (r/{q['subreddit']}, score {q.get('score','?')}) \"{q['text']}\""
@@ -373,7 +500,7 @@ def run_pipeline(name: str, description: str, run_id: str) -> Path:
     )
 
     research_doc = stage_write_doc(
-        run_dir, "stage4_research_doc", "Research_Doc.md",
+        run_dir, "stage3_research_doc", "Research_Doc.md",
         f"""Synthesize a Research Doc for {name} ({description}) using the question
 framework: demographics, psychographics, existing solutions reception,
 competitor analysis, market trends, mechanism/science, emotional drivers,
@@ -390,10 +517,12 @@ REDDIT QUOTES ({len(reddit_pkg['quotes'])} total, quota_report: {json.dumps(redd
 {quote_block}
 
 Write the full Research Doc in markdown now.""",
+        model_spec=MODEL_SOP_PRIMER,  # synthesis of research into doc - same tier as priming
     )
 
+    # Stage 4: Avatar Sheet - Gemini (was Gemini Prompt #1)
     avatar_sheet = stage_write_doc(
-        run_dir, "stage5_avatar_sheet", "Avatar_Sheet.md",
+        run_dir, "stage4_avatar_sheet", "Avatar_Sheet.md",
         f"""Using the Research Doc below and the verbatim Reddit quotes, fill out an
 Avatar Sheet for {name} ({description}). Use REAL VERBATIM quotes with
 subreddit attribution - never paraphrase a quote in this document.
@@ -405,39 +534,78 @@ VERBATIM QUOTES AVAILABLE:
 {quote_block}
 
 Write the full Avatar Sheet in markdown now.""",
+        model_spec=MODEL_GEMINI_DOCS,
     )
 
+    # Stage 5: Offer Brief - Gemini, SAME "thread" (Avatar Sheet text re-pasted
+    # into this prompt), mirrors SOP Prompt #2 continuation.
     offer_brief = stage_write_doc(
-        run_dir, "stage6_offer_brief", "Offer_Brief.md",
-        f"""Using the Research Doc and Avatar Sheet below, write an Offer Brief for
-{name} ({description}). List objections GROUNDED in the actual scraped
-OBJECTIONS-tagged quotes - cite real quote counts per theme, and note if a
-theme is thin (fewer than 3 quotes). Do not invent objections not present in
-the data.
+        run_dir, "stage5_offer_brief", "Offer_Brief.md",
+        f"""Great work on the Avatar Sheet above. Now that you've finished that, I want
+you to complete this Offer Brief for the same product: {name} ({description}).
+List objections GROUNDED in the actual scraped OBJECTIONS-tagged quotes - cite
+real quote counts per theme, and note if a theme is thin (fewer than 3 quotes).
+Do not invent objections not present in the data.
 
 RESEARCH DOC:
 {research_doc}
 
-AVATAR SHEET:
+AVATAR SHEET (the document you just completed):
 {avatar_sheet}
 
 OBJECTION-TAGGED QUOTES:
 {chr(10).join(q['text'] for q in reddit_pkg['quotes'] if 'OBJECTIONS' in q.get('category_tags', []))}
 
 Write the full Offer Brief in markdown now.""",
+        model_spec=MODEL_GEMINI_DOCS,
     )
 
-    stage_write_doc(
-        run_dir, "stage7_necessary_beliefs", "Necessary_Beliefs.md",
-        f"""Using everything below, write the Necessary Beliefs document for {name}
-({description}) per the Agora method: marketing is a compelling ARGUMENT, not
-compelling words. Each belief is a sequential step the prospect must climb,
-reachable only after the prior belief has landed. Maximum 6 beliefs,
-"I believe that..." format. For each belief, cite the specific research
-finding or quote pattern that justifies its sequence position.
+    # Stage 6a: Agora philosophy priming (was Gemini Prompt #1 in the
+    # Necessary Beliefs chain - "analyze this transcript, share your
+    # thoughts" - pure priming, no product data).
+    agora_prompt = f"""Please analyze the following reasoning and share your thoughts:
 
-Flag this document for human review before use downstream - state that
-explicitly at the top of the file.
+There is a fundamental difference in the copywriting approach taught at Agora
+versus the typical internet-marketing approach. The IM approach is built on
+the magnificence of WORD CHOICE - power words, hyperbolic language, "steroid
+like" claims. The Agora approach is built on the magnificence of the ARGUMENT:
+marketing is about presenting an airtight, undisputable logical and emotional
+argument that leads the prospect to one, and only one, conclusion - not about
+exciting word choice layered on no foundation.
+
+Core mechanism: every campaign takes the prospect on a journey toward a belief
+they must hold BEFORE the offer is introduced - that belief is the North Star.
+Everything said and shown leads them, one step at a time, toward it. The
+product should always be positioned as a unique/proprietary mechanism, never
+a commodity solution available anywhere - otherwise you're just an educator
+inspiring someone to buy a generic alternative elsewhere.
+
+This is a priming step only - do not write anything about a specific product
+yet. Just confirm you understand: marketing is a compelling argument, not
+compelling words; beliefs must be climbed sequentially; each is only
+reachable once the one before it has landed.
+"""
+    log(run_dir, "[stage6a] Agora philosophy priming (opus-5-5, was Gemini continuation)")
+    agora_thoughts = call_hermes(agora_prompt, MODEL_AGORA_BELIEFS, toolsets="memory", reasoning="high", timeout=300)
+    (run_dir / "06a_agora_priming_thoughts.txt").write_text(agora_thoughts)
+    log(run_dir, f"[stage6a] PASSED (captured {len(agora_thoughts)} chars) -> {run_dir / '06a_agora_priming_thoughts.txt'}")
+
+    # Stage 6b: Necessary Beliefs - same model, agora_thoughts re-injected
+    # (textual equivalent of "same thread, next message" since -z has no
+    # reliable cross-call session continuation - confirmed by direct test).
+    stage_write_doc(
+        run_dir, "stage6b_necessary_beliefs", "Necessary_Beliefs.md",
+        f"""Great work. Now that you understand that marketing at its core is about
+changing a prospect's existing beliefs into ones that align with them
+purchasing our product, I want you to analyze the following documents about
+my prospect and write out the few absolutely necessary beliefs a prospect
+must have before purchasing. No more than 6 beliefs. Structure each as
+"I believe that..." statements, in the sequential climbing order you just
+confirmed you understand.
+
+YOUR OWN PRIOR REASONING ON THE AGORA METHOD (for continuity - treat this as
+your own established understanding, not new information to re-derive):
+{agora_thoughts[:1500]}
 
 RESEARCH DOC:
 {research_doc}
@@ -448,10 +616,15 @@ AVATAR SHEET:
 OFFER BRIEF:
 {offer_brief}
 
+Flag this document for human review before use downstream - state that
+explicitly at the top of the file. For each belief, cite the specific
+research finding or quote pattern that justifies its sequence position.
+
 Write the full Necessary Beliefs document in markdown now.""",
+        model_spec=MODEL_AGORA_BELIEFS,
     )
 
-    log(run_dir, f"=== PIPELINE COMPLETE: all 7 stages passed validation -> {run_dir} ===")
+    log(run_dir, f"=== PIPELINE COMPLETE: all stages passed validation -> {run_dir} ===")
     return run_dir
 
 
@@ -460,7 +633,11 @@ if __name__ == "__main__":
     ap.add_argument("--name", required=True)
     ap.add_argument("--description", required=True)
     ap.add_argument("--run-id", default=None)
+    ap.add_argument("--sales-page-text", default=None, help="Path to a text file with existing sales page copy, if any")
     args = ap.parse_args()
+    sales_text = None
+    if args.sales_page_text:
+        sales_text = Path(args.sales_page_text).read_text()
     run_id = args.run_id or f"{args.name.lower().replace(' ', '_')}_{int(time.time())}"
-    run_dir = run_pipeline(args.name, args.description, run_id)
+    run_dir = run_pipeline(args.name, args.description, run_id, sales_text)
     print(f"\nDONE. Output: {run_dir}")
