@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "required": ["market_sizing", "competitor_findings", "mechanism_science", "psychographic_framing", "sources"],
+  "properties": {
+    "market_sizing": {"type": "string", "minLength": 50},
+    "competitor_findings": {"type": "string", "minLength": 50},
+    "mechanism_science": {"type": "string", "minLength": 50},
+    "psychographic_framing": {"type": "string", "minLength": 50},
+    "sources": {"type": "array", "items": {"type": "string"}, "minItems": 5}
+  },
+  "additionalProperties": true
+}

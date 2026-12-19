@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "required": ["quotes", "quota_report", "gaps", "run_log_path", "quotes_csv_path"],
+  "properties": {
+    "quotes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["text", "subreddit", "permalink", "date_posted", "score", "category_tags"],
+        "properties": {
+          "text": {"type": "string"},
+          "subreddit": {"type": "string"},
+          "thread_title": {"type": "string"},
+          "permalink": {"type": "string"},
+          "date_posted": {"type": "string"},
+          "score": {"type": "integer"},
+          "category_tags": {"type": "array", "items": {"type": "string"}},
+          "format_tags": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "minItems": 1
+    },
+    "quota_report": {"type": "object"},
+    "gaps": {"type": "array", "items": {"type": "string"}},
+    "run_log_path": {"type": "string"},
+    "quotes_csv_path": {"type": "string"}
+  },
+  "additionalProperties": true
+}

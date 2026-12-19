@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "required": ["subreddits", "keyword_terms", "category_quotas", "format_quotas", "competing_solution_terms"],
+  "properties": {
+    "subreddits": {"type": "array", "items": {"type": "string"}, "minItems": 3},
+    "keyword_terms": {"type": "array", "items": {"type": "string"}, "minItems": 10},
+    "category_quotas": {
+      "type": "object",
+      "required": ["HOPES_DREAMS", "VICTORIES", "FAILURES_MONEY_WASTED", "LIKES", "DISLIKES", "HORROR_STORIES", "OBJECTIONS", "PROVIDER_TRUST", "PRIVACY"],
+      "additionalProperties": {"type": "integer"}
+    },
+    "format_quotas": {"type": "object", "additionalProperties": {"type": "integer"}},
+    "competing_solution_terms": {"type": "array", "items": {"type": "string"}}
+  },
+  "additionalProperties": false
+}
